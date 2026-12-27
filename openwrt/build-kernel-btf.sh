@@ -37,7 +37,12 @@ for dir in "arch/$kernel_arch/include" "arch/$kernel_arch/include/generated" inc
     "arch/$kernel_arch/include/uapi" "arch/$kernel_arch/include/generated/uapi" include/uapi include/generated/uapi .; do
     flags+=("-I$kernel_dir/$dir")
 done
-flags+=(-std=gnu11 -funsigned-char -fshort-wchar -fno-common -fno-PIE -O2 -g -gdwarf-4 -fno-eliminate-unused-debug-types -Wno-error -Wno-unused-function -Wno-unused-variable)
+# -fms-extensions: kernel >= 6.19 builds with it (kbuild c4781dc3d1cf) and
+# newer headers rely on it, e.g. net/sock.h socket_lock_t includes the tagged
+# struct slock_owned anonymously in a union; without the flag slock/owned are
+# not members and stub compilation fails on 7.3 headers. Harmless on older
+# headers (6.12 official SDK) that do not use the extension.
+flags+=(-std=gnu11 -fms-extensions -funsigned-char -fshort-wchar -fno-common -fno-PIE -O2 -g -gdwarf-4 -fno-eliminate-unused-debug-types -Wno-error -Wno-unused-function -Wno-unused-variable)
 if [[ $kernel_arch == x86 ]]; then
     flags+=(-m64 -mno-red-zone)
 fi
