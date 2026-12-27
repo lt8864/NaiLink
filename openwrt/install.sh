@@ -1102,10 +1102,70 @@ case "$probe_cpu" in armv7|mips|mipsle)
 	printf 'NaiLink: 32 位版本仅为实验构建；已测常见内核无法加载必需的 BPF 回调。最小内核探针通过后，仍需完整透明代理和长期运行验证。\n' ;;
 esac
 
+
+# --- bundled kmods (begin) ---
+# daed-router depends on kmod-sched-core/kmod-sched-bpf/kmod-veth. Stock
+# ZWRT/ImmortalWrt feeds for these targets carry no target packages repo, so
+# the bundle ships the three kmod apks built with the same kernel config
+# (kernel-btf workflow, assets/kmods/<zte|pt1570>/). Install them locally
+# before the package preflight when missing. Kernel config already has the
+# modules =m, so vermagic matches and a plain apk add satisfies the kernel
+# dependency. Do NOT fall back to --force-broken-world on mismatch: apk
+# documents it deletes world constraints and still cannot install packages
+# with unsatisfiable dependencies. Fail with a clear message instead.
+bundled_kmod_files=''
+install_bundled_kmods() {
+	[ "$format" = apk ] || return 0
+	kmod_missing=''
+	for kmod_pkg in kmod-sched-core kmod-sched-bpf kmod-veth; do
+		installed "$kmod_pkg" || kmod_missing="$kmod_missing $kmod_pkg"
+	done
+	[ -n "$kmod_missing" ] || return 0
+	kmod_target=$(firmware_value DISTRIB_TARGET) || return 0
+	case "$kmod_target" in
+	zte/zx279133) kmod_key=zte ;;
+	taurus/generic) kmod_key=pt1570 ;;
+	*) return 0 ;;
+	esac
+	[ -n "$asset_dir" ] && [ -d "$asset_dir/kmods/$kmod_key" ] || return 0
+	kmod_files=''
+	for kmod_pkg in kmod-sched-core kmod-sched-bpf kmod-veth; do
+		kmod_file=$(ls "$asset_dir/kmods/$kmod_key/$kmod_pkg"-*.apk 2>/dev/null | head -n 1)
+		[ -n "$kmod_file" ] || return 0
+		kmod_files="$kmod_files $kmod_file"
+	done
+	if [ "$mode" = dry-run ]; then
+		printf 'NaiLink: Dry run: would install bundled kmods for %s:%s\n' "$kmod_target" "$kmod_missing"
+		bundled_kmod_files=$kmod_files
+		return 0
+	fi
+	printf 'NaiLink: 软件源缺少内核模块%s，安装包内 kmod（%s）…\n' "$kmod_missing" "$kmod_target"
+	# shellcheck disable=SC2086
+	if ! apk add --allow-untrusted --no-network $kmod_files; then
+		fail "包内 kmod 安装失败，多为内核 vermagic 与固件构建不一致（当前内核 $(uname -r)）。请使用与固件同批构建的 kmod，或刷带 BTF+kmod 的固件。未安装 NaiLink。"
+	fi
+	for kmod_pkg in kmod-sched-core kmod-sched-bpf kmod-veth; do
+		installed "$kmod_pkg" || fail "kmod $kmod_pkg 安装后仍未登记，停止安装 NaiLink。"
+	done
+	# Load now so dae datapath works without reboot; file presence is the
+	# hard gate, modprobe result is reported but not fatal here (the eBPF
+	# probe and service start remain the real check).
+	for kmod_mod in sch_ingress cls_bpf veth; do
+		modprobe "$kmod_mod" 2>/dev/null || printf 'NaiLink: modprobe %s 未成功，重启后由模块自动加载。\n' "$kmod_mod"
+	done
+	ls /lib/modules/"$(uname -r)"/sch_ingress.ko* /lib/modules/"$(uname -r)"/cls_bpf.ko* \
+		/lib/modules/"$(uname -r)"/veth.ko* >/dev/null 2>&1 ||
+		printf 'NaiLink: 警告：/lib/modules/%s 下未找到预期 .ko 文件。\n' "$(uname -r)"
+}
+# --- bundled kmods (end) ---
+
+# Bundled kmods first (only when missing and a matching local set exists);
+# otherwise the feed preflight below reports the original error unchanged.
+install_bundled_kmods
 # Native package managers resolve kmods against the router's own feeds/kernel ABI.
 # Never force dependencies or add a feed for a different firmware.
 apk_offline=0
-if [ "$format" = apk ] && apk add --no-network --simulate --allow-untrusted "$stage/$runtime_file" "$stage/$plugin_file" >"$stage/preflight.log" 2>&1; then
+if [ "$format" = apk ] && apk add --no-network --simulate --allow-untrusted $bundled_kmod_files "$stage/$runtime_file" "$stage/$plugin_file" >"$stage/preflight.log" 2>&1; then
 	# Installed/cached dependencies need no feed refresh or late network access.
 	# A new dependency still takes the normal firmware-feed path below.
 	apk_offline=1
@@ -1122,7 +1182,7 @@ fi
 # --simulate opens the database read-only and uses existing index caches.
 # Do not add --no-network: APK would mask uncached packages in HTTP(S) feeds.
 if [ "$format" = apk ] && [ "$apk_offline" = 0 ]; then
-	apk add --simulate --allow-untrusted "$stage/$runtime_file" "$stage/$plugin_file" || fail 'Package preflight failed. NaiLink was not stopped or uninstalled. Check firmware feeds/dependencies; dry runs require cached indexes.'
+	apk add --simulate --allow-untrusted $bundled_kmod_files "$stage/$runtime_file" "$stage/$plugin_file" || fail 'Package preflight failed. NaiLink was not stopped or uninstalled. Check firmware feeds/dependencies; dry runs require cached indexes.'
 fi
 [ "$mode" != dry-run ] || { printf 'NaiLink: Dry run passed; no packages, configuration or services changed.\n'; exit 0; }
 if [ "$managed" = 1 ]; then
