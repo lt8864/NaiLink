@@ -1,0 +1,310 @@
+name: Devices one-click package (G7615 / G7615V2 / PT1570-R10)
+
+# 三台设备同为 aarch64_cortex-a53 + APK v3，只编一条 arm64 线出包。
+# 与上游 openwrt.yml assemble 的取舍：上游全架构（x86/arm64/armv7/mips
+# × ipk/apk + 全量回归）产通用包；本 workflow 只编三台需要的 arm64/apk，
+# 省时，bundle 为 universal 式布局（根 install.sh 菜单 + assets/），
+# assets 内含本仓库改版 install.sh、manifest.tsv 与 kernel-btf 附件
+# （含 zte/zx279133、taurus/generic 通配条目，生成回填后生效）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version X.Y.Z, must match source'
+        default: '0.6.98'
+        required: true
+      publish_release:
+        description: 'Publish GitHub release with one-click bundle'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: devices-package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ inputs.version }}
+      GOOS: linux
+      CGO_ENABLED: '0'
+      TZ: Asia/Shanghai
+    steps:
+      - name: Checkout NaiLink (this repo)
+        uses: actions/checkout@v7
+        with:
+          path: nailink
+          submodules: recursive
+
+      - name: Prepare - verify version, arch and BTF entries (read-only)
+        id: prepare
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          python3 scripts/publish-openwrt.py check-version "$VERSION"
+          python3 - <<'PY'
+          import json, pathlib
+          matrix = json.loads(pathlib.Path("openwrt/sdk-matrix.json").read_text())
+          row = next((r for r in matrix if r["name"] == "apk-arm64"), None)
+          assert row and row["cpu"] == "arm64" and row["format"] == "apk", row
+          assert "aarch64_cortex-a53" in row["architectures"], row["architectures"]
+          pathlib.Path("/tmp/sdk-sha.txt").write_text(row["sha256"])
+          # 通配 BTF 条目必须在 index 里；sha 全零=尚未生成，只警告不阻断
+          index = json.loads(pathlib.Path("openwrt/kernel-btf/index.json").read_text())
+          for target in ("zte/zx279133", "taurus/generic"):
+              entry = next((e for e in index if e["target"] == target and e["firmware"] == "*"), None)
+              assert entry, f"wildcard BTF entry missing for {target}"
+              state = "placeholder, not generated yet" if entry["sha256"] == "0" * 64 else "ready"
+              print(f"BTF {target}: {entry['file']} kernel={entry['kernel']} {state}")
+          # reuse-protocol-extension.py 逐字节校验上游源码，prepare 不改
+          # build.py/sdk-matrix.json（patch 在 cores 之后），此处只断言目标
+          text = pathlib.Path("openwrt/build.py").read_text()
+          assert text.count('if target["cpu"] == "x86_64":') == 1, "build.py luci condition changed"
+          PY
+          echo "sdk_sha=$(cat /tmp/sdk-sha.txt)" >> "$GITHUB_OUTPUT"
+          sh -n openwrt/install.sh openwrt/universal-install.sh
+          python3 -m py_compile openwrt/manifest.py openwrt/runtime.py \
+            openwrt/build.py openwrt/singbox.py openwrt/mihomo.py \
+            openwrt/verify-gateway-packages.py scripts/fetch-openwrt-sdk.py \
+            scripts/reuse-protocol-extension.py scripts/publish-openwrt.py
+          df -h /
+
+      - uses: pnpm/action-setup@v6.0.9
+        with:
+          package_json_file: nailink/package.json
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: nailink/pnpm-lock.yaml
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.0'
+          cache-dependency-path: nailink/wing/go.sum
+
+      - name: Cache OpenWrt SDK archive
+        uses: actions/cache@v5
+        with:
+          path: /tmp/daed-sdk/apk-arm64.tar.zst
+          key: sdk-apk-arm64-${{ steps.prepare.outputs.sdk_sha }}
+
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm zstd build-essential gawk gettext libncurses-dev \
+            libssl-dev python3 rsync unzip
+
+      - name: Build web UI
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm --dir apps/web build:openwrt
+          test -f apps/web/dist-openwrt/index.html
+
+      - name: Build optional cores (sing-box / extra / mihomo, arm64)
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          mkdir -p .build/cores
+          python3 openwrt/singbox.py --cpu arm64 --work /tmp/nailink-core-build \
+            --output .build/optional-core --verify-pins
+          python3 scripts/reuse-protocol-extension.py --cpu arm64 --output .build/extra-core
+          python3 openwrt/mihomo.py --cpu arm64 --work /tmp/nailink-mihomo-build \
+            --output .build/mihomo-core --verify-pins
+          cp .build/optional-core/*-arm64.tar.gz .build/cores/
+          cp .build/extra-core/*-arm64.tar.gz .build/cores/
+          cp .build/mihomo-core/*-arm64.tar.gz .build/cores/
+          ls -lh .build/cores/
+
+      # cores 源码校验已过，现在才改上游两处：sdk-matrix 只留 cortex-a53；
+      # build.py 的 luci 包改到 cortex-a53 轮产出（否则 arm64 单线缺面板）
+      - name: Patch upstream for arm64-only packaging (after cores)
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib
+          matrix_path = pathlib.Path("openwrt/sdk-matrix.json")
+          matrix = json.loads(matrix_path.read_text())
+          row = next(r for r in matrix if r["name"] == "apk-arm64")
+          assert "aarch64_cortex-a53" in row["architectures"]
+          row["architectures"] = ["aarch64_cortex-a53"]
+          matrix_path.write_text(json.dumps(matrix, indent=2) + "\n")
+          build = pathlib.Path("openwrt/build.py")
+          text = build.read_text()
+          old = 'if target["cpu"] == "x86_64":'
+          assert text.count(old) == 1
+          build.write_text(text.replace(old, 'if architecture == "aarch64_cortex-a53":'))
+          print("patched sdk-matrix + build.py")
+          PY
+          python3 -m py_compile openwrt/build.py
+
+      - name: Build runtime (dae eBPF + helpers, arm64)
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          mkdir -p .build/runtime
+          python3 openwrt/runtime.py --cpu arm64 --wing wing \
+            --web apps/web/dist-openwrt --version "$VERSION" \
+            --work /tmp/daed-runtime-sdk --output .build/runtime
+          ls -lh .build/runtime/
+          file .build/runtime/daed .build/runtime/btf-probe .build/runtime/luci-proxy
+
+      - name: Build APK packages with pinned SDK (apk-arm64)
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch-openwrt-sdk.py --target apk-arm64 --work /tmp/daed-sdk
+          python3 openwrt/build.py --target apk-arm64 \
+            --binary .build/runtime/daed --btf-probe .build/runtime/btf-probe \
+            --luci-proxy .build/runtime/luci-proxy --version "$VERSION" \
+            --work /tmp/daed-sdk --output .build/packages
+          python3 openwrt/verify-gateway-packages.py .build/packages /tmp/daed-sdk/apk-arm64
+          ls -lh .build/packages/
+          test -f ".build/packages/daed-router-${VERSION}-aarch64_cortex-a53.apk"
+          test -f ".build/packages/luci-app-daed-router-${VERSION}.apk"
+
+      # universal 式 bundle：根 install.sh（菜单）+ assets/（改版 install.sh、
+      # manifest.tsv、apk、daed-check、btf-probe、kernel-btf 附件、cores）。
+      # manifest 的 kernel-btf 行复用 manifest.py 的 kernel_btf_records，
+      # 通配条目占位时自动跳过、生成回填后自动带入。
+      - name: Assemble one-click bundle with kernel BTF assets
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, importlib.util, json, os, pathlib, re, shutil
+          version = os.environ["VERSION"]
+          root = pathlib.Path("nailink")
+          top = pathlib.Path(f"dist/NaiLink-{version}-devices")
+          assets = top / "assets"
+          (assets / "cores").mkdir(parents=True, exist_ok=True)
+          def sha(p): return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+          rows = []
+          for fmt, arch, pkg, src in (
+              ("apk", "aarch64_cortex-a53", "daed-router",
+               root / f".build/packages/daed-router-{version}-aarch64_cortex-a53.apk"),
+              ("apk", "all", "luci-app-daed-router",
+               root / f".build/packages/luci-app-daed-router-{version}.apk"),
+              ("support", "all", "check", root / "openwrt/files/daed-check"),
+              ("support", "arm64", "btf-probe", root / ".build/runtime/btf-probe"),
+          ):
+              name = {"check": "daed-check", "btf-probe": "btf-probe-arm64"}.get(pkg, src.name)
+              shutil.copyfile(src, assets / name)
+              rows.append([fmt, arch, pkg, name, sha(assets / name), version])
+          spec = importlib.util.spec_from_file_location("manifest", root / "openwrt/manifest.py")
+          manifest = importlib.util.module_from_spec(spec); spec.loader.exec_module(manifest)
+          targets = json.loads((root / "openwrt/sdk-matrix.json").read_text())
+          btf_rows = list(manifest.kernel_btf_records(assets, version, targets))
+          rows.extend(btf_rows)
+          print("kernel-btf rows in manifest:", [r[3] for r in btf_rows])
+          installer = (root / "openwrt/install.sh").read_text(encoding="utf-8")
+          installer, n = re.subn(r"^release=openwrt-v\d+\.\d+\.\d+$",
+                                 "release=openwrt-v" + version, installer, flags=re.MULTILINE)
+          assert n == 1, "installer release tag"
+          (assets / "install.sh").write_text(installer, encoding="utf-8", newline="\n")
+          shutil.copyfile(root / "openwrt/kernel-btf/index.json", assets / "kernel-btf-index.json")
+          sizes = sorted({r[3] for r in rows})
+          (assets / "manifest.tsv").write_text(
+              "# daed-openwrt-manifest-v1\n"
+              + "".join(f"# size\t{name}\t{(assets / name).stat().st_size}\n" for name in sizes)
+              + "".join("\t".join(r) + "\n" for r in sorted(rows)))
+          # 本地 cores：install.sh --local-cores 认 <engine>-arm64.tar.gz
+          core_sums = []
+          for engine, pattern in (("sing-box", "nailink-sing-box-*-arm64.tar.gz"),
+                                  ("mihomo", "nailink-mihomo-*-arm64.tar.gz")):
+              found = [p for p in (root / ".build/cores").glob(pattern)
+                       if "extra" not in p.name and "source" not in p.name]
+              assert len(found) == 1, (engine, found)
+              dest = assets / "cores" / f"{engine}-arm64.tar.gz"
+              shutil.copyfile(found[0], dest)
+              core_sums.append(f"{sha(dest)}  {dest.name}\n")
+          (assets / "cores/SHA256SUMS").write_text("".join(sorted(core_sums)))
+          shutil.copyfile(root / "openwrt/universal-install.sh", top / "install.sh")
+          (top / "README.txt").write_text(
+              "NaiLink 三台一键安装包（ZTE G7615/G7615V2、友华 PT1570-R10-4GE）\n"
+              "上传解压后以 root 执行 sh install.sh 打开中文菜单。\n"
+              "原版固件缺 BTF 时，安装器先查软件源，再用包内 kernel-btf 附件\n"
+              "（zte/zx279133、taurus/generic 通配匹配，探针通过才安装）。\n",
+              encoding="utf-8")
+          PY
+          sh -n "dist/NaiLink-${VERSION}-devices/install.sh" \
+                "dist/NaiLink-${VERSION}-devices/assets/install.sh"
+          tar -czf "dist/nailink-${VERSION}-zte-g7615-g7615v2-pt1570.tar.gz" \
+            -C dist "NaiLink-${VERSION}-devices"
+          cp "nailink/.build/packages/daed-router-${VERSION}-aarch64_cortex-a53.apk" \
+             "nailink/.build/packages/luci-app-daed-router-${VERSION}.apk" dist/
+          (cd dist && sha256sum "nailink-${VERSION}-zte-g7615-g7615v2-pt1570.tar.gz" \
+            "daed-router-${VERSION}-aarch64_cortex-a53.apk" \
+            "luci-app-daed-router-${VERSION}.apk" > SHA256SUMS-release.txt)
+          ls -lh dist/ "dist/NaiLink-${VERSION}-devices/assets/"
+          {
+            echo "## NaiLink $VERSION 三台一键安装包（含 kernel BTF）"
+            echo ""
+            echo "适用: ZTE G7615 / G7615V2 / 友华 PT1570-R10-4GE（aarch64_cortex-a53 + apk）"
+            echo ""
+            echo '```sh'
+            echo "cd /tmp && uclient-fetch -O nailink.tar.gz https://github.com/${{ github.repository }}/releases/download/nailink-${VERSION}-devices-btf/nailink-${VERSION}-zte-g7615-g7615v2-pt1570.tar.gz && tar -xzf nailink.tar.gz && cd NaiLink-${VERSION}-devices && sh install.sh"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nailink-${{ inputs.version }}-devices-btf
+          path: |
+            dist/nailink-${{ inputs.version }}-zte-g7615-g7615v2-pt1570.tar.gz
+            dist/daed-router-${{ inputs.version }}-aarch64_cortex-a53.apk
+            dist/luci-app-daed-router-${{ inputs.version }}.apk
+            dist/SHA256SUMS-release.txt
+
+      - name: Publish release
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="nailink-${VERSION}-devices-btf"
+          notes="$(mktemp)"
+          cat > "$notes" <<EOF
+          NaiLink ${VERSION} 三台一键安装包，适用 ZTE G7615 / G7615V2 / 友华 PT1570-R10-4GE（aarch64_cortex-a53 + APK v3）。包内含 kernel-btf 附件：原版固件缺 BTF 时安装器自动匹配补齐（探针通过才安装）。
+
+          路由器 SSH 一键命令:
+          \`\`\`sh
+          cd /tmp && uclient-fetch -O nailink.tar.gz https://github.com/${{ github.repository }}/releases/download/${tag}/nailink-${VERSION}-zte-g7615-g7615v2-pt1570.tar.gz && tar -xzf nailink.tar.gz && cd NaiLink-${VERSION}-devices && sh install.sh
+          \`\`\`
+          EOF
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "release $tag exists, uploading with --clobber"
+          else
+            gh release create "$tag" --repo "${{ github.repository }}" \
+              --title "NaiLink ${VERSION} (G7615/G7615V2/PT1570 + kernel BTF)" --notes-file "$notes"
+          fi
+          gh release upload "$tag" --repo "${{ github.repository }}" --clobber \
+            "dist/nailink-${VERSION}-zte-g7615-g7615v2-pt1570.tar.gz" \
+            "dist/daed-router-${VERSION}-aarch64_cortex-a53.apk" \
+            "dist/luci-app-daed-router-${VERSION}.apk" \
+            dist/SHA256SUMS-release.txt
+          echo "release: https://github.com/${{ github.repository }}/releases/tag/${tag}"
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: devices-package-logs
+          path: |
+            nailink/.build/packages/*.tsv
+            dist/
+          if-no-files-found: ignore

@@ -1,0 +1,392 @@
+name: Kernel BTF for G7615 / G7615V2 / PT1570-R10
+
+# 为三台自定义固件生成 detached BTF 附件（openwrt/kernel-btf/ 通配条目）：
+# ZTE G7615/G7615V2 共用 zte/zx279133 内核一份，PT1570 taurus/generic 一份。
+# 方法与上游官方附件一致：原版内核配置+头文件 + 交叉 gcc 编 dae shadow_btf
+# stub，pahole 1.30 提取 detached BTF。不编固件，只编 toolchain+内核。
+# 最小 seed 只选 target+device：内核配置必须保持原版（不加 DEBUG_INFO_BTF，
+# 否则 autoconf 与原版固件不一致，stub 类型信息对不上）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_back:
+        description: 'Commit generated .btf back to openwrt/kernel-btf/ and backfill index.json'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kernel-btf-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  btf:
+    name: BTF ${{ matrix.key }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: zte
+            fw_repo: lt8864/ZWRT
+            fw_ref: next
+            target: zte/zx279133
+            out_prefix: nailink-btf-zwrt-zte-zx279133
+          - key: pt1570
+            fw_repo: lt8864/rtl9617c-immortalwrt
+            fw_ref: master
+            target: taurus/generic
+            out_prefix: nailink-btf-immortalwrt-taurus
+    env:
+      TZ: Asia/Shanghai
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Checkout NaiLink (this repo)
+        uses: actions/checkout@v7
+        with:
+          path: nailink
+
+      - name: Checkout firmware tree
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.fw_repo }}
+          ref: ${{ matrix.fw_ref }}
+          path: fw
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Record firmware source SHA
+        id: fw
+        working-directory: fw
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          echo "fw_repo=${{ matrix.fw_repo }} ref=${{ matrix.fw_ref }} sha=$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 clang cmake cpio curl device-tree-compiler \
+            ecj fastjar file flex gawk gettext gcc-multilib g++-multilib git \
+            gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libdw-dev libelf-dev libfuse-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libclang-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            p7zip-full patch pkgconf python3 python3-setuptools \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd
+          df -h /
+
+      # toolchain 缓存：staging + build stamps 一起存，save/restore path
+      # 逐字相同（路径集合是 cache identity 的一部分，PassWall2 run #1-3
+      # 教训）。key 绑固件源码 SHA；命中后仍验证 gcc 可执行才跳过编译。
+      - name: Restore toolchain cache
+        id: tc-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            fw/staging_dir
+            fw/build_dir/host
+            fw/build_dir/hostpkg
+            fw/build_dir/toolchain-*
+          key: kernel-btf-toolchain-${{ matrix.key }}-${{ steps.fw.outputs.sha }}
+
+      - name: Prepare feeds and minimal config seed
+        working-directory: fw
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.key }}" = pt1570 ]; then
+            # rtl9617c 树硬前提（honk 版脚手架已验证）：video feed 拽 qt
+            # 递归、honk feed 同名遮蔽、rtl9617c feed 是 git 子模块、
+            # openwrt-fttr Kconfig 自依赖。
+            sed -i 's|^src-git video |#src-git video |' feeds.conf.default
+            sed -i 's|^src-git honk |#src-git honk |' feeds.conf.default
+          fi
+          ./scripts/feeds update -a
+          if [ "${{ matrix.key }}" = pt1570 ]; then
+            git -C feeds/rtl9617c submodule update --init --recursive --depth 1
+            FTTR_MK=feeds/rtl9617c/openwrt-fttr/fttr/Makefile
+            if [ -f "$FTTR_MK" ]; then
+              sed -i -e 's|+FTTR_PLATFORM_FIBERHOME_AN4475_G2:kmod-fiberhome-fsl ||g' \
+                     -e 's|+FTTR_PLATFORM_FIBERHOME_AN4475_G2:ip-full ||g' "$FTTR_MK"
+            fi
+          fi
+          ./scripts/feeds install -a
+          # 最小 seed：只选 target+device，内核配置保持原版 fragment。
+          # 不要加 DEBUG_INFO_BTF/honk/passwall2 选择——stub 必须对齐原版
+          # 内核 autoconf。DEVEL/CCACHE 不需要（不编包）。
+          if [ "${{ matrix.key }}" = zte ]; then
+            cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+          CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615=y
+          CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615v2=y
+          EOF
+          else
+            cat > .config <<'EOF'
+          CONFIG_TARGET_taurus=y
+          CONFIG_TARGET_taurus_generic=y
+          CONFIG_TARGET_taurus_generic_DEVICE_youhua_pt1570_r10_4ge=y
+          EOF
+          fi
+          make defconfig
+          # defconfig 后断言 target/device 没被静默丢弃（几分钟内暴露）
+          if [ "${{ matrix.key }}" = zte ]; then
+            grep -qx 'CONFIG_TARGET_zte_zx279133=y' .config
+            grep -qx 'CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615=y' .config
+            grep -qx 'CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615v2=y' .config
+          else
+            grep -qx 'CONFIG_TARGET_taurus_generic=y' .config
+            grep -qx 'CONFIG_TARGET_taurus_generic_DEVICE_youhua_pt1570_r10_4ge=y' .config
+          fi
+          grep -E '^CONFIG_(TARGET_BOARD|TARGET_SUBTARGET|LINUX_[0-9_]+)=' .config || true
+
+      - name: Verify restored toolchain
+        id: tc-verify
+        run: |
+          set -euo pipefail
+          usable=false
+          if [ "${{ steps.tc-cache.outputs.cache-hit }}" = "true" ]; then
+            gcc_bin="$(find fw/staging_dir -path '*/bin/aarch64-*-gcc' -type f -print -quit 2>/dev/null || true)"
+            if [ -n "$gcc_bin" ] && "$gcc_bin" --version >/dev/null 2>&1; then
+              usable=true
+              echo "toolchain cache usable: $gcc_bin"
+            else
+              echo "::warning::toolchain cache hit but gcc missing/unusable, cold build"
+            fi
+          fi
+          echo "usable=$usable" >> "$GITHUB_OUTPUT"
+
+      - name: Build host tools and toolchain
+        if: steps.tc-verify.outputs.usable != 'true'
+        working-directory: fw
+        run: |
+          set -euo pipefail
+          make download -j"$(nproc)" || make download -j1 V=s
+          make tools/compile toolchain/compile -j"$(nproc)"
+          df -h /
+
+      - name: Save toolchain cache
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: |
+            fw/staging_dir
+            fw/build_dir/host
+            fw/build_dir/hostpkg
+            fw/build_dir/toolchain-*
+          key: kernel-btf-toolchain-${{ matrix.key }}-${{ steps.fw.outputs.sha }}
+
+      - name: Compile kernel (headers + autoconf for BTF stub)
+        working-directory: fw
+        run: |
+          set -euo pipefail
+          # target/linux/prepare 不生成 .config；直接 compile（honk 版教训）
+          if ! make target/linux/compile -j"$(nproc)"; then
+            for f in logs/target/linux/compile.txt logs/target/linux/install.txt; do
+              [ -f "$f" ] && { echo "===== $f (tail)"; tail -n 100 "$f"; }
+            done
+            exit 1
+          fi
+          df -h /
+
+      - name: Build pahole 1.30 and fetch shadow_btf stubs
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.30 \
+            https://git.kernel.org/pub/scm/devel/pahole/pahole.git /tmp/pahole-src
+          cmake -S /tmp/pahole-src -B /tmp/pahole-build \
+            -DCMAKE_BUILD_TYPE=Release -D__LIB=lib
+          cmake --build /tmp/pahole-build -j"$(nproc)"
+          /tmp/pahole-build/pahole --version
+          /tmp/pahole-build/pahole --version | grep -q 'v1\.30'
+          mkdir -p /tmp/shadow-btf
+          base=https://raw.githubusercontent.com/daeuniverse/openwrt-packages/e104a4930c5fc4f625f3355257626495685424f5/src
+          curl -fsSL "$base/shadow_btf_core.c" -o /tmp/shadow-btf/shadow_btf_core.c
+          curl -fsSL "$base/shadow_btf_modules.c" -o /tmp/shadow-btf/shadow_btf_modules.c
+          curl -fsSL "$base/shadow_btf_private.c" -o /tmp/shadow-btf/shadow_btf_private.c
+          # 固定提交三文件 sha 写死断言（2026-12-27 实测）
+          cat > /tmp/shadow-btf.sha256 <<'EOF'
+          1d0bbe8f21958e8990bce84df77fa13b43cc08ee14ed6fd5cb964a031a595bee  /tmp/shadow-btf/shadow_btf_core.c
+          4c1c1071ca3e53f8ea71e7bddb037559a01736da87573d367d03dc21e73b814b  /tmp/shadow-btf/shadow_btf_modules.c
+          e19d5f6c6cbf93702fa46f134da2fd33eb05e1d75d4690c46b3d56ffce46fb53  /tmp/shadow-btf/shadow_btf_private.c
+          EOF
+          sha256sum -c /tmp/shadow-btf.sha256
+
+      - name: Assemble SDK-equivalent tree and generate BTF
+        id: btf
+        run: |
+          set -euo pipefail
+          # build-kernel-btf.sh 只用 SDK 三样：build_dir 内唯一 autoconf.h
+          # 定位 kernel_dir、staging_dir 交叉 gcc、内核头文件树。完整固件树
+          # build_dir 里 toolchain 的 kernel-headers 也可能有 autoconf.h，
+          # 只认 target-* 下的内核树并断言唯一。
+          mapfile -t configs < <(find fw/build_dir -path '*/target-*/linux-*/linux-*/include/generated/autoconf.h' || true)
+          if [ "${#configs[@]}" -ne 1 ]; then
+            echo "::error::expected exactly 1 target kernel autoconf.h, found ${#configs[@]}"
+            printf '%s\n' "${configs[@]}" || true
+            find fw/build_dir -maxdepth 4 -name autoconf.h || true
+            exit 1
+          fi
+          kernel_dir="${configs[0]%/include/generated/autoconf.h}"
+          kver="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' "$kernel_dir/include/generated/utsrelease.h")"
+          test -n "$kver"
+          echo "kernel_dir=$kernel_dir kver=$kver"
+          gcc_bin="$(find fw/staging_dir -path '*/bin/aarch64-*-gcc' -type f -print -quit)"
+          test -x "$gcc_bin"
+          prefix="$(basename "$gcc_bin" | sed 's/gcc$//')"
+          echo "cross prefix=$prefix"
+          # 拼 SDK 等价目录。注意 build-kernel-btf.sh 用 find 定位
+          # autoconf.h 与 staging gcc，find 不跟随符号链接目录，所以目录
+          # 层级必须是真实目录、只链接文件/叶子目录（链接指回本机固件树，
+          # 同一 runner 内有效，避免拷贝数 GB staging；编译器 -I 跟随链接）。
+          rm -rf sdk-eq
+          kdst="sdk-eq/build_dir/linux-$kver"
+          mkdir -p "$kdst/include/generated"
+          cp "$kernel_dir/include/generated/autoconf.h" "$kdst/include/generated/"
+          cp "$kernel_dir/include/generated/utsrelease.h" "$kdst/include/generated/"
+          for e in "$kernel_dir"/include/*; do
+            [ "$(basename "$e")" = generated ] || ln -s "$PWD/$e" "$kdst/include/"
+          done
+          for e in "$kernel_dir"/include/generated/*; do
+            case "$(basename "$e")" in
+              autoconf.h|utsrelease.h) ;;
+              *) ln -s "$PWD/$e" "$kdst/include/generated/" ;;
+            esac
+          done
+          ln -s "$PWD/$kernel_dir/arch" "$kdst/arch"
+          mkdir -p sdk-eq/staging_dir/toolchain/bin
+          ln -s "$PWD/$gcc_bin" "sdk-eq/staging_dir/toolchain/bin/${prefix}gcc"
+          ln -s "$PWD/$(dirname "$gcc_bin")/${prefix}ld" "sdk-eq/staging_dir/toolchain/bin/${prefix}ld"
+          # 自检：脚本的两个 find 必须各命中一个
+          test "$(find sdk-eq/build_dir -path '*/include/generated/autoconf.h' | wc -l)" = 1
+          test -x "$(find sdk-eq/staging_dir -path "*/bin/${prefix}gcc" -print -quit)"
+          tar -czf /tmp/sdk-eq.tar.gz -C . sdk-eq
+          sdk_sha="$(sha256sum /tmp/sdk-eq.tar.gz | cut -d' ' -f1)"
+          out="${{ matrix.out_prefix }}-${kver}.btf"
+          bash nailink/openwrt/build-kernel-btf.sh \
+            /tmp/sdk-eq.tar.gz "$sdk_sha" "$kver" arm64 "$prefix" \
+            /tmp/shadow-btf /tmp/pahole-build/pahole "$PWD/$out"
+          test -s "$out"
+          # BTF magic 0xEB9F 小端 = 9f eb
+          magic="$(od -An -tx1 -N2 "$out" | tr -d ' \n')"
+          [ "$magic" = "9feb" ] || { echo "::error::bad BTF magic $magic"; exit 1; }
+          sha="$(sha256sum "$out" | cut -d' ' -f1)"
+          size="$(stat -c%s "$out")"
+          echo "file=$out" >> "$GITHUB_OUTPUT"
+          echo "kver=$kver" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          python3 - "$out" "$kver" "$sha" <<'PY'
+          import json, sys
+          meta = {"target": "${{ matrix.target }}", "kernel": sys.argv[2],
+                  "file": sys.argv[1], "sha256": sys.argv[3],
+                  "fw_repo": "${{ matrix.fw_repo }}", "fw_ref": "${{ matrix.fw_ref }}",
+                  "fw_sha": "${{ steps.fw.outputs.sha }}"}
+          open("btf-meta-${{ matrix.key }}.json", "w").write(json.dumps(meta, indent=2) + "\n")
+          print(meta)
+          PY
+          {
+            echo "## Kernel BTF ${{ matrix.key }}"
+            echo ""
+            echo "- target: \`${{ matrix.target }}\` kernel: \`$kver\`"
+            echo "- file: \`$out\` ($size bytes)"
+            echo "- sha256: \`$sha\`"
+            echo "- firmware source: ${{ matrix.fw_repo }}@${{ matrix.fw_ref }} (${{ steps.fw.outputs.sha }})"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -lh "$out" "btf-meta-${{ matrix.key }}.json"
+
+      - name: Upload BTF artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-btf-${{ matrix.key }}
+          path: |
+            ${{ steps.btf.outputs.file }}
+            btf-meta-${{ matrix.key }}.json
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-btf-${{ matrix.key }}-logs
+          path: |
+            fw/logs/target/linux/*.txt
+            fw/.config
+          if-no-files-found: ignore
+
+  commit-back:
+    name: Commit BTF back to repo
+    if: inputs.commit_back
+    needs: btf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout NaiLink (this repo)
+        uses: actions/checkout@v7
+
+      - name: Download BTF artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: kernel-btf-*
+          merge-multiple: true
+          path: btf-in
+
+      - name: Backfill index.json and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh btf-in/
+          python3 - <<'PY'
+          import hashlib, json, pathlib, shutil
+          root = pathlib.Path("openwrt/kernel-btf")
+          index = json.loads((root / "index.json").read_text())
+          metas = {json.loads(p.read_text())["target"]: json.loads(p.read_text())
+                   for p in sorted(pathlib.Path("btf-in").glob("btf-meta-*.json"))}
+          assert set(metas) == {"zte/zx279133", "taurus/generic"}, metas.keys()
+          btfs = sorted(pathlib.Path("btf-in").glob("nailink-btf-*.btf"))
+          assert len(btfs) == 2, btfs
+          by_prefix = {"nailink-btf-zwrt-zte-zx279133-": "zte/zx279133",
+                       "nailink-btf-immortalwrt-taurus-": "taurus/generic"}
+          for btf in btfs:
+              target = next((t for p, t in by_prefix.items() if btf.name.startswith(p)), None)
+              assert target, btf.name
+              kver = btf.name[:-4].rsplit("-", 1)[-1]
+              sha = hashlib.sha256(btf.read_bytes()).hexdigest()
+              assert btf.read_bytes()[:2] == bytes.fromhex("9feb"), btf.name
+              assert metas[target]["file"] == btf.name and metas[target]["sha256"] == sha
+              entry = next((e for e in index
+                            if e["target"] == target and e["firmware"] == "*"), None)
+              assert entry, target
+              old_file = entry["file"]
+              entry["kernel"] = kver
+              entry["file"] = btf.name
+              entry["sha256"] = sha
+              shutil.copyfile(btf, root / btf.name)
+              if old_file != btf.name and (root / old_file).exists():
+                  (root / old_file).unlink()
+              print(target, kver, btf.name, sha)
+          (root / "index.json").write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add openwrt/kernel-btf/
+          git status --short
+          if git diff --cached --quiet; then
+            echo "no changes to commit"
+          else
+            git commit -m "Add kernel BTF for zte/zx279133 and taurus/generic (generated)"
+            git push
+          fi
