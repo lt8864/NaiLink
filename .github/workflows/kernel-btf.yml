@@ -317,6 +317,54 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           ls -lh "$out" "btf-meta-${{ matrix.key }}.json"
 
+      # daed-router 依赖 kmod-sched-core/kmod-sched-bpf/kmod-veth，原版
+      # 固件软件源没有 target packages 源、内核未内置，实机安装卡在此。
+      # BTF 已用原版 seed 生成完毕，现在才追加 kmod 包选择：ZTE 内核
+      # fragment 里 NET_SCH_INGRESS/NET_CLS_BPF/VETH 本来就是 =m，选包
+      # 不改内核配置，vermagic 与原版一致，apk 依赖可正常满足。
+      - name: Build bundled kmod packages (sched-core/sched-bpf/veth)
+        working-directory: fw
+        run: |
+          set -euo pipefail
+          cat >> .config <<'EOF'
+          CONFIG_PACKAGE_kmod-sched-core=m
+          CONFIG_PACKAGE_kmod-sched-bpf=m
+          CONFIG_PACKAGE_kmod-veth=m
+          EOF
+          make defconfig
+          for pkg in kmod-sched-core kmod-sched-bpf kmod-veth; do
+            grep -qx "CONFIG_PACKAGE_${pkg}=m" .config || {
+              echo "::error::$pkg not =m after defconfig"; grep "CONFIG_PACKAGE_${pkg}" .config || true; exit 1; }
+          done
+          # kmod 包需要内核 .config，内核已编过；增量重编模块后打包。
+          make target/linux/compile -j"$(nproc)"
+          make package/kernel/linux/compile -j"$(nproc)"
+          mkdir -p "../kmods-out/${{ matrix.key }}"
+          for pkg in kmod-sched-core kmod-sched-bpf kmod-veth; do
+            mapfile -t found < <(find bin/targets -path "*/packages/${pkg}-*.apk" || true)
+            if [ "${#found[@]}" -ne 1 ]; then
+              echo "::error::expected exactly 1 ${pkg} apk, found ${#found[@]}"
+              printf '%s\n' "${found[@]}" || true
+              find bin/targets -name 'kmod-*.apk' | head -20 || true
+              exit 1
+            fi
+            cp "${found[0]}" "../kmods-out/${{ matrix.key }}/"
+            echo "kmod: ${found[0]}"
+          done
+          ls -lh "../kmods-out/${{ matrix.key }}/"
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          meta_path = pathlib.Path("../btf-meta-${{ matrix.key }}.json")
+          meta = json.loads(meta_path.read_text())
+          kdir = pathlib.Path("../kmods-out/${{ matrix.key }}")
+          meta["kmods"] = [{"file": f.name,
+                            "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+                           for f in sorted(kdir.glob("*.apk"))]
+          assert len(meta["kmods"]) == 3, meta["kmods"]
+          meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+          print(meta["kmods"])
+          PY
+
       - name: Upload BTF artifact
         uses: actions/upload-artifact@v7
         with:
@@ -324,6 +372,7 @@ jobs:
           path: |
             ${{ steps.btf.outputs.file }}
             btf-meta-${{ matrix.key }}.json
+            kmods-out/${{ matrix.key }}/
 
       - name: Upload logs on failure
         if: failure()
@@ -388,6 +437,29 @@ jobs:
                   (root / old_file).unlink()
               print(target, kver, btf.name, sha)
           (root / "index.json").write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
+          # kmod 附件：与 BTF 同批生成，提交到 kmods/<key>/，kmods.json
+          # 记录 kernel/文件名/sha（devices-package 打包时按目录取）。
+          kmods_index = {}
+          for key, target in (("zte", "zte/zx279133"), ("pt1570", "taurus/generic")):
+              src_dir = pathlib.Path("btf-in/kmods-out") / key
+              apks = sorted(src_dir.glob("*.apk"))
+              assert len(apks) == 3, (key, apks)
+              dest_dir = root / "kmods" / key
+              dest_dir.mkdir(parents=True, exist_ok=True)
+              for old_apk in dest_dir.glob("*.apk"):
+                  old_apk.unlink()
+              files = []
+              for apk in apks:
+                  sha = hashlib.sha256(apk.read_bytes()).hexdigest()
+                  meta_kmods = {k["file"]: k["sha256"] for k in metas[target].get("kmods", [])}
+                  assert meta_kmods.get(apk.name) == sha, (key, apk.name)
+                  shutil.copyfile(apk, dest_dir / apk.name)
+                  files.append({"file": apk.name, "sha256": sha})
+              kmods_index[key] = {"target": target, "kernel": metas[target]["kernel"],
+                                  "files": files}
+              print(key, "kmods", [f["file"] for f in files])
+          (root / "kmods" / "kmods.json").write_text(
+              json.dumps(kmods_index, indent=2, ensure_ascii=False) + "\n")
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

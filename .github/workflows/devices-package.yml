@@ -64,6 +64,16 @@ jobs:
               assert entry, f"wildcard BTF entry missing for {target}"
               state = "placeholder, not generated yet" if entry["sha256"] == "0" * 64 else "ready"
               print(f"BTF {target}: {entry['file']} kernel={entry['kernel']} {state}")
+          # kmod 附件（kernel-btf workflow 生成提交）：两组齐全才算完整；
+          # 缺失只警告不硬失败，兼容旧仓库状态（包仍可出，实机靠软件源）。
+          for key in ("zte", "pt1570"):
+              kdir = pathlib.Path(f"openwrt/kernel-btf/kmods/{key}")
+              apks = sorted(kdir.glob("*.apk")) if kdir.is_dir() else []
+              names = [a.name for a in apks]
+              ok = len(apks) == 3 and all(
+                  any(n.startswith(pkg + "-") for n in names)
+                  for pkg in ("kmod-sched-core", "kmod-sched-bpf", "kmod-veth"))
+              print(f"kmods {key}: {names} {'ready' if ok else 'WARNING missing/incomplete'}")
           # reuse-protocol-extension.py 逐字节校验上游源码，prepare 不改
           # build.py/sdk-matrix.json（patch 在 cores 之后），此处只断言目标
           text = pathlib.Path("openwrt/build.py").read_text()
@@ -216,6 +226,23 @@ jobs:
           assert n == 1, "installer release tag"
           (assets / "install.sh").write_text(installer, encoding="utf-8", newline="\n")
           shutil.copyfile(root / "openwrt/kernel-btf/index.json", assets / "kernel-btf-index.json")
+          # kmod 附件进 assets/kmods/<key>/，install.sh 按 DISTRIB_TARGET
+          # 选组本地安装；缺失时警告不阻断（兼容旧仓库状态）。
+          for key in ("zte", "pt1570"):
+              src_dir = root / f"openwrt/kernel-btf/kmods/{key}"
+              apks = sorted(src_dir.glob("*.apk")) if src_dir.is_dir() else []
+              if len(apks) == 3:
+                  dest_dir = assets / "kmods" / key
+                  dest_dir.mkdir(parents=True, exist_ok=True)
+                  for apk in apks:
+                      shutil.copyfile(apk, dest_dir / apk.name)
+                  print(f"bundled kmods {key}:", [a.name for a in apks])
+              else:
+                  print(f"WARNING: kmods {key} missing/incomplete, bundle without them")
+          kmods_json = root / "openwrt/kernel-btf/kmods/kmods.json"
+          if kmods_json.is_file():
+              (assets / "kmods").mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(kmods_json, assets / "kmods" / "kmods.json")
           sizes = sorted({r[3] for r in rows})
           (assets / "manifest.tsv").write_text(
               "# daed-openwrt-manifest-v1\n"
@@ -237,7 +264,8 @@ jobs:
               "NaiLink 三台一键安装包（ZTE G7615/G7615V2、友华 PT1570-R10-4GE）\n"
               "上传解压后以 root 执行 sh install.sh 打开中文菜单。\n"
               "原版固件缺 BTF 时，安装器先查软件源，再用包内 kernel-btf 附件\n"
-              "（zte/zx279133、taurus/generic 通配匹配，探针通过才安装）。\n",
+              "（zte/zx279133、taurus/generic 通配匹配，探针通过才安装）。\n"
+              "软件源缺 kmod-sched-core/sched-bpf/veth 时自动装包内 kmod。\n",
               encoding="utf-8")
           PY
           sh -n "dist/NaiLink-${VERSION}-devices/install.sh" \
