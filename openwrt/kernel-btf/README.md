@@ -47,3 +47,9 @@ defconfig 后编 toolchain 并 `target/linux/compile`，拼 SDK 等价目录
 必须重新生成；通配匹配放宽的是固件身份字段，不是内核 ABI——最终是否
 可用以安装时 eBPF 探针结果为准，仍需在三台实机上验收 dae 透明代理
 （节点连通、DNS、IPv4/IPv6 分流）后才算支持成立。
+
+生成脚本注意：`openwrt/build-kernel-btf.sh` 的 stub 编译 flags 带
+`-fms-extensions`。内核 6.19 起 kbuild 启用该扩展，新头文件依赖它——
+如 7.3 `net/sock.h` 的 `socket_lock_t` 把 tagged struct `slock_owned`
+匿名包含在 union 里，缺此 flag 时 `slock`/`owned` 不是成员、stub 编译
+直接报错（官方 6.12 SDK 头文件未用该扩展，所以上游原脚本没暴露）。
