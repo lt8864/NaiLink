@@ -53,3 +53,26 @@ defconfig 后编 toolchain 并 `target/linux/compile`，拼 SDK 等价目录
 如 7.3 `net/sock.h` 的 `socket_lock_t` 把 tagged struct `slock_owned`
 匿名包含在 union 里，缺此 flag 时 `slock`/`owned` 不是成员、stub 编译
 直接报错（官方 6.12 SDK 头文件未用该扩展，所以上游原脚本没暴露）。
+
+## 配套 kmod 附件（sched-core / sched-bpf / veth）
+
+`daed-router` 依赖 `kmod-sched-core`、`kmod-sched-bpf`、`kmod-veth`。
+三台原版固件的软件源没有 target packages 源、内核也未内置这三个模块
+（2026-12-27 ZWRT zte/zx279133 7.3.10 实机确认：BTF 探针已过，安装卡
+在依赖无包）。因此 `kernel-btf.yml` 在生成 BTF 后追加
+`CONFIG_PACKAGE_kmod-{sched-core,sched-bpf,veth}=m` 再编一轮，打包
+`bin/targets/*/*/packages/kmod-*.apk`；勾选 `commit_back` 时提交到
+`kmods/<zte|pt1570>/` 并在 `kmods/kmods.json` 记录 target、kernel、
+文件名与 sha256。`devices-package.yml` 把两组打进一键包
+`assets/kmods/<zte|pt1570>/`（缺失只警告，兼容旧仓库状态）。
+
+顺序上 BTF 先用原版 seed 生成、之后才改 seed 编 kmod；且 ZTE 内核
+fragment 里 `NET_SCH_INGRESS`/`NET_CLS_BPF`/`VETH` 本来就是 `=m`，
+选包不改内核配置，kmod 的 vermagic 与原版固件一致，`apk add` 可正常
+满足 `kernel (=<版本>~<vermagic>)` 依赖。安装器在 preflight 前检查：
+三包缺失且包内有与 `DISTRIB_TARGET` 匹配的一组（`zte/zx279133`→zte、
+`taurus/generic`→pt1570）时先本地 `apk add --allow-untrusted` 并
+modprobe；已装则跳过，无本地组则保持原软件源报错。vermagic 不一致时
+明确报错停止，**不用** `--force-broken-world`——apk 文档明确它会删除
+world 约束、且仍装不了依赖不满足的包。固件内核版本/配置变更后，BTF
+与 kmod 必须同批重新生成。
