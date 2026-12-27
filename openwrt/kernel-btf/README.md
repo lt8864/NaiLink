@@ -16,3 +16,34 @@ bash openwrt/build-kernel-btf.sh SDK SDK_SHA256 6.12.112 KERNEL_ARCH CROSS_PREFI
 rockchip 使用 `arm64` 和 `aarch64-openwrt-linux-musl-`。x86 使用 `x86` 和 `x86_64-openwrt-linux-musl-`。配套内核构建选项和源码来自表中对应的官方目标目录及 SDK；发布校验以 `index.json` 的文件摘要为准。
 
 其他 OpenWrt 目标、iStoreOS 和 ImmortalWrt 继续使用各自固件的 BTF 或软件源。增加备用附件时需要对应目标的 SDK、内核 ABI 和真实内核验收。ARMv7、MIPS 大端及小端保持实验支持，同一架构的不同固件仍可能缺少 dae 所需的内核能力。
+
+## 自定义固件通配条目（ZTE G7615/G7615V2、友华 PT1570-R10-4GE）
+
+以下两条是通配条目：`firmware`/`release`/`revision`/`kernel_package_version`
+为 `*`，只按 target + 架构 + 包格式 + 内核版本四元组匹配。自定义固件
+（ZWRT、ImmortalWrt taurus）的 `DISTRIB_*` 与内核包版本无法钉死到单次
+构建，精确八字段身份哈希必然匹配不上；通配路径不要求 `DISTRIB_TAINTS`
+为空，但其余四道闸不变：发布清单记录 SHA-256 校验、BTF 解析探针、
+带候选文件的 eBPF 内核探针、目标文件已存在绝不覆盖。探针不过就不安装。
+
+| 目标 | 适用机型/固件 | 内核 | 附件 |
+| --- | --- | --- | --- |
+| `zte/zx279133` | ZTE G7615 / G7615V2，ZWRT（ImmortalWrt 系）原版 | 7.3.10 | `nailink-btf-zwrt-zte-zx279133-7.3.10.btf` |
+| `taurus/generic` | 友华 PT1570-R10-4GE，ImmortalWrt（rtl9617c）原版 | 6.18.x（生成时回填实际版本） | `nailink-btf-immortalwrt-taurus-<内核版本>.btf` |
+
+生成方法：`.github/workflows/kernel-btf.yml`（手动触发）分别 checkout
+`lt8864/ZWRT@next` 与 `lt8864/rtl9617c-immortalwrt@master`，用最小 seed
+（只选 target+device，不带 honk/PassWall2 等包选择，内核配置保持原版）
+defconfig 后编 toolchain 并 `target/linux/compile`，拼 SDK 等价目录
+（`build_dir` 内唯一 `autoconf.h` 的内核树 + `staging_dir` 交叉 gcc），
+用 pahole 1.30 与 dae 上游固定提交的三个 `shadow_btf_*.c` 跑
+`openwrt/build-kernel-btf.sh`。勾选 `commit_back` 时把 `.btf` 提交回本
+目录，并同步回填 `index.json` 对应条目的 `kernel`、`file` 与 `sha256`。
+
+`index.json` 里通配条目的 `sha256` 全零是占位：附件尚未生成，
+`manifest.py` 会跳过占位条目、绝不打包；生成回填后才随发布包分发。
+
+注意：BTF 只对生成所用内核源码+配置有效。固件内核版本或配置变更后
+必须重新生成；通配匹配放宽的是固件身份字段，不是内核 ABI——最终是否
+可用以安装时 eBPF 探针结果为准，仍需在三台实机上验收 dae 透明代理
+（节点连通、DNS、IPv4/IPv6 分流）后才算支持成立。
