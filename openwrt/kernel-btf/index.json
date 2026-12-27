@@ -33,7 +33,7 @@
     "kernel": "7.3.10",
     "kernel_package_version": "*",
     "file": "nailink-btf-zwrt-zte-zx279133-7.3.10.btf",
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    "sha256": "04fd6fce72c9227f6bed23b8aa2393857c614271bf2e562c21ced7674ead2021"
   },
   {
     "firmware": "*",
@@ -42,9 +42,9 @@
     "target": "taurus/generic",
     "architecture": "aarch64_cortex-a53",
     "package_format": "apk",
-    "kernel": "6.18.0",
+    "kernel": "6.18.64",
     "kernel_package_version": "*",
-    "file": "nailink-btf-immortalwrt-taurus-6.18.0.btf",
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    "file": "nailink-btf-immortalwrt-taurus-6.18.64.btf",
+    "sha256": "866c29c9035d5cd0142a26c5f909ed2438aa75b2015b90b3384e8ef1d5618449"
   }
 ]
