@@ -1,0 +1,38 @@
+{
+  "zte": {
+    "target": "zte/zx279133",
+    "kernel": "7.3.10",
+    "files": [
+      {
+        "file": "kmod-sched-bpf-7.3.10-r1.apk",
+        "sha256": "701a00a397be2487b0c0086492987025110b0641a45f512cbfb99ef79cfe3e8f"
+      },
+      {
+        "file": "kmod-sched-core-7.3.10-r1.apk",
+        "sha256": "ad43b88cd31e7041c880dc8ae9546ca9bbb8bb955f16bbf3ca2bc76f83c71da4"
+      },
+      {
+        "file": "kmod-veth-7.3.10-r1.apk",
+        "sha256": "dcacef409412ac8127d056da490403ed33dc7e96cf5d470f4761ced55a27b81e"
+      }
+    ]
+  },
+  "pt1570": {
+    "target": "taurus/generic",
+    "kernel": "6.18.64",
+    "files": [
+      {
+        "file": "kmod-sched-bpf-6.18.64-r1.apk",
+        "sha256": "834a8c11286ea6e4f5f29596a7627ff1574c259a6a95937d575bde1685d6f498"
+      },
+      {
+        "file": "kmod-sched-core-6.18.64-r1.apk",
+        "sha256": "1601635bfc1cc1ec91ea1042e743cf3afd20c58fd8622be51089cc66dea65840"
+      },
+      {
+        "file": "kmod-veth-6.18.64-r1.apk",
+        "sha256": "af607863e7a61a26010d1942db1f9fdee25b63a848321cab99f9ad0ca8bb468f"
+      }
+    ]
+  }
+}
