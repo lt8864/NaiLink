@@ -21,10 +21,27 @@ def kernel_btf_records(directory, version, targets):
     }
     fields = ("firmware", "release", "revision", "target", "architecture",
               "package_format", "kernel", "kernel_package_version")
+    # Wildcard entries (custom firmware such as ZWRT / ImmortalWrt taurus,
+    # whose DISTRIB_ID/RELEASE/REVISION and kernel package version cannot be
+    # pinned to one build) use "*" for the four build-specific fields. Their
+    # identity key is the target+architecture+package_format+kernel tuple;
+    # install.sh computes the same key and still gates on the record SHA-256,
+    # the BTF parser and the on-kernel eBPF probe before installing.
+    wildcard_fields = {"firmware", "release", "revision", "kernel_package_version"}
     for entry in json.loads((source / "index.json").read_text(encoding="utf-8")):
         identity = [entry[key] for key in fields]
-        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./_+~-]*", value) for value in identity):
+        wildcard = all(entry[key] == "*" for key in wildcard_fields)
+        if any(value == "*" for value in identity) and not wildcard:
+            raise ValueError("Partial wildcard firmware identity for kernel BTF")
+        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./_+~-]*", value)
+               for key, value in zip(fields, identity)
+               if not (wildcard and key in wildcard_fields)):
             raise ValueError("Invalid firmware identity for kernel BTF")
+        if wildcard and entry["sha256"] == "0" * 64:
+            # Placeholder until kernel-btf.yml generates the blob and commits
+            # it back with the real checksum; never ship a placeholder.
+            print("Skipping placeholder kernel BTF entry:", entry["file"])
+            continue
         cpu = supported.get((entry["package_format"], entry["architecture"]))
         if cpu is None:
             raise ValueError("Kernel BTF does not match a supported package ABI")

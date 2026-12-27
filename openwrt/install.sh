@@ -920,10 +920,14 @@ repair_btf_from_feed() {
 		btf_version=$(opkg info vmlinux-btf | awk '$1 == "Version:" {print $2}' | sort -u)
 	fi
 	# Refuse missing/ambiguous versions and a same-CPU but different kernel.
-	btf_revision=${btf_version#"$btf_kernel"-}
-	[ "$btf_revision" != "$btf_version" ] || return 1
-	case "$btf_revision" in ''|*[!0-9r]*) return 1 ;; esac
-	printf '%s\n' "$btf_revision" | grep -Eq '^r?[0-9]+$' || return 1
+	# APK builds carry the kernel vermagic: "<kernel>~<vermagic>-rN"; the old
+	# "<kernel>-rN" shape is the ipk one. Accept both, nothing else.
+	case "$btf_version" in
+		"$btf_kernel"-*) btf_revision=${btf_version#"$btf_kernel"-} ;;
+		"$btf_kernel"'~'*) btf_revision=${btf_version#"$btf_kernel"'~'} ;;
+		*) return 1 ;;
+	esac
+	case "$btf_revision" in ''|*[!0-9a-fA-Fr~._-]*|*..*) return 1 ;; esac
 	if [ "$format" = apk ]; then
 		btf_package apk add "vmlinux-btf=$btf_version" || return 1
 	else
@@ -962,12 +966,26 @@ repair_btf_from_release() {
 	btf_revision_id=$(firmware_value DISTRIB_REVISION) || return 1
 	btf_target=$(firmware_value DISTRIB_TARGET) || return 1
 	btf_arch=$(firmware_value DISTRIB_ARCH) || return 1
-	btf_taints=$(firmware_value DISTRIB_TAINTS) || return 1
-	[ -z "$btf_taints" ] && [ "$btf_arch" = "$selected_arch" ] || return 1
-	btf_kernel_package=$(installed_kernel_version) || return 1
-	btf_identity=$(printf '%s\n' "$btf_firmware" "$btf_release" "$btf_revision_id" \
-		"$btf_target" "$btf_arch" "$format" "$btf_kernel" "$btf_kernel_package" | sha256sum)
-	btf_record=$(record '# kernel-btf' "${btf_identity%% *}" "$probe_cpu") || return 1
+	btf_taints=$(firmware_value DISTRIB_TAINTS) || btf_taints=''
+	[ "$btf_arch" = "$selected_arch" ] || return 1
+	btf_kernel_package=$(installed_kernel_version) || btf_kernel_package=''
+	btf_record=''
+	# Exact build identity first: only for untainted stock firmware whose
+	# DISTRIB_* fields and kernel package version match a pinned entry.
+	if [ -z "$btf_taints" ] && [ -n "$btf_kernel_package" ]; then
+		btf_identity=$(printf '%s\n' "$btf_firmware" "$btf_release" "$btf_revision_id" \
+			"$btf_target" "$btf_arch" "$format" "$btf_kernel" "$btf_kernel_package" | sha256sum)
+		btf_record=$(record '# kernel-btf' "${btf_identity%% *}" "$probe_cpu") || btf_record=''
+	fi
+	# Wildcard entries for custom firmware (ZWRT / ImmortalWrt taurus): match
+	# target+architecture+package_format+kernel only. Taints do not block this
+	# path; the record SHA-256, BTF parser and on-kernel eBPF probe below are
+	# still mandatory gates, and an existing destination is never replaced.
+	if [ -z "$btf_record" ]; then
+		btf_identity=$(printf '%s\n' '*' '*' '*' \
+			"$btf_target" "$btf_arch" "$format" "$btf_kernel" '*' | sha256sum)
+		btf_record=$(record '# kernel-btf' "${btf_identity%% *}" "$probe_cpu") || return 1
+	fi
 	btf_asset=$(printf '%s\n' "$btf_record" | cut -f4)
 	case "$btf_asset" in nailink-btf-*.btf) ;; *) fail 'Unexpected matching kernel BTF filename.' ;; esac
 	[ "$(printf '%s\n' "$btf_record" | cut -f6)" = "$(printf '%s\n' "$support" | cut -f6)" ] ||
