@@ -44,7 +44,11 @@ def kernel_btf_records(directory, version, targets):
             continue
         cpu = supported.get((entry["package_format"], entry["architecture"]))
         if cpu is None:
-            raise ValueError("Kernel BTF does not match a supported package ABI")
+            # Entry targets an ABI this bundle does not ship (e.g. the
+            # official rockchip/x86 fallbacks in an arm64-only device
+            # package whose sdk-matrix was trimmed to cortex-a53).
+            print("Skipping kernel BTF entry for unsupported ABI:", entry["file"])
+            continue
         key = hashlib.sha256(("\n".join(identity) + "\n").encode("ascii")).hexdigest()
         name, checksum = entry["file"], entry["sha256"]
         if (key in identities or name in filenames
