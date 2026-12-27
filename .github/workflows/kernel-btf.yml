@@ -59,6 +59,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Assert BTF stub flags match modern kernel headers
+        run: |
+          set -euo pipefail
+          # 7.3 net/sock.h 的 socket_lock_t 用 -fms-extensions 的匿名
+          # tagged struct（struct slock_owned 无 declarator）；缺此 flag
+          # slock/owned 不是成员，stub 编译在 toolchain 长跑后才爆。
+          # 开编前断言，几秒内暴露（run #1 教训）。
+          grep -q -- '-fms-extensions' nailink/openwrt/build-kernel-btf.sh
+
       - name: Record firmware source SHA
         id: fw
         working-directory: fw
